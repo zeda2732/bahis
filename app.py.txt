@@ -1,0 +1,473 @@
+# ==========================================================
+# IDDAA ORAN ANALIZ SISTEMI (TEK DOSYA SURUMU)
+# ==========================================================
+# Özellikler:
+#
+# 1. SQLite veritabanı oluşturur
+# 2. Günlük bülteni simüle eder
+# 3. Geçmiş maç verilerini saklar
+# 4. Aynı oranların geçmiş başarı oranlarını hesaplar
+# 5. Gün sonu sonuç girişi yapılabilir
+# 6. Haftalık performans raporu oluşturur
+# 7. Mock veri ile test edilebilir
+#
+# Python 3.10+
+#
+# Gerekli Kurulum:
+#
+# pip install pandas numpy tabulate
+#
+# ==========================================================
+
+import sqlite3
+import pandas as pd
+from datetime import datetime
+from tabulate import tabulate
+
+DB_FILE = "iddaa.db"
+
+# ==========================================================
+# VERITABANI
+# ==========================================================
+
+class DatabaseManager:
+
+    def __init__(self):
+        self.conn = sqlite3.connect(DB_FILE)
+        self.cursor = self.conn.cursor()
+
+    def create_tables(self):
+
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS matches(
+
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+            match_date TEXT,
+
+            home_team TEXT,
+            away_team TEXT,
+
+            odds_ms1 REAL,
+            odds_draw REAL,
+            odds_ms2 REAL,
+
+            odds_over25 REAL,
+            odds_under25 REAL,
+
+            result TEXT
+        )
+        """)
+
+        self.conn.commit()
+
+    def insert_match(self, match):
+
+        self.cursor.execute("""
+        INSERT INTO matches(
+
+            match_date,
+
+            home_team,
+            away_team,
+
+            odds_ms1,
+            odds_draw,
+            odds_ms2,
+
+            odds_over25,
+            odds_under25,
+
+            result
+
+        )
+
+        VALUES(?,?,?,?,?,?,?,?,?)
+        """, (
+
+            match["date"],
+
+            match["home"],
+            match["away"],
+
+            match["ms1"],
+            match["ms0"],
+            match["ms2"],
+
+            match["over25"],
+            match["under25"],
+
+            match.get("result")
+
+        ))
+
+        self.conn.commit()
+
+    def update_result(self, match_id, result):
+
+        self.cursor.execute("""
+        UPDATE matches
+        SET result = ?
+        WHERE id = ?
+        """, (result, match_id))
+
+        self.conn.commit()
+
+    def get_all_matches(self):
+
+        return pd.read_sql("""
+        SELECT *
+        FROM matches
+        """, self.conn)
+
+    def get_finished_matches(self):
+
+        return pd.read_sql("""
+        SELECT *
+        FROM matches
+        WHERE result IS NOT NULL
+        """, self.conn)
+
+    def close(self):
+        self.conn.close()
+
+
+# ==========================================================
+# GUNLUK BULTEN (SCRAPER YERINE MOCK)
+# ==========================================================
+
+class BulletinScraper:
+
+    @staticmethod
+    def get_daily_bulletin():
+
+        data = [
+
+            {
+                "date":"2026-06-14",
+                "home":"Galatasaray",
+                "away":"Trabzonspor",
+
+                "ms1":1.55,
+                "ms0":3.80,
+                "ms2":5.20,
+
+                "over25":1.70,
+                "under25":2.05
+            },
+
+            {
+                "date":"2026-06-14",
+                "home":"Fenerbahce",
+                "away":"Konyaspor",
+
+                "ms1":1.42,
+                "ms0":4.10,
+                "ms2":6.10,
+
+                "over25":1.62,
+                "under25":2.20
+            },
+
+            {
+                "date":"2026-06-14",
+                "home":"Besiktas",
+                "away":"Kasimpasa",
+
+                "ms1":1.88,
+                "ms0":3.30,
+                "ms2":4.20,
+
+                "over25":1.95,
+                "under25":1.85
+            }
+        ]
+
+        return pd.DataFrame(data)
+
+
+# ==========================================================
+# ORAN ANALIZ MOTORU
+# ==========================================================
+
+class OddsAnalyzer:
+
+    def __init__(self, db):
+
+        self.db = db
+
+    def analyze_ms1(self, current_odd):
+
+        matches = self.db.get_finished_matches()
+
+        if len(matches) == 0:
+
+            return {
+                "sample":0,
+                "success_rate":0
+            }
+
+        similar = matches[
+            (matches["odds_ms1"] >= current_odd - 0.05) &
+            (matches["odds_ms1"] <= current_odd + 0.05)
+        ]
+
+        sample_size = len(similar)
+
+        if sample_size == 0:
+
+            return {
+                "sample":0,
+                "success_rate":0
+            }
+
+        success = len(
+            similar[
+                similar["result"] == "1"
+            ]
+        )
+
+        return {
+
+            "sample":sample_size,
+
+            "success_rate":round(
+                success / sample_size * 100,
+                2
+            )
+        }
+
+    def analyze_over25(self, current_odd):
+
+        matches = self.db.get_finished_matches()
+
+        if len(matches) == 0:
+
+            return {
+                "sample":0,
+                "success_rate":0
+            }
+
+        similar = matches[
+            (matches["odds_over25"] >= current_odd - 0.05) &
+            (matches["odds_over25"] <= current_odd + 0.05)
+        ]
+
+        total = len(similar)
+
+        if total == 0:
+
+            return {
+                "sample":0,
+                "success_rate":0
+            }
+
+        success = len(
+            similar[
+                similar["result"] == "OVER"
+            ]
+        )
+
+        return {
+            "sample":total,
+            "success_rate":round(
+                success / total * 100,
+                2
+            )
+        }
+
+
+# ==========================================================
+# HAFTALIK RAPORLAMA
+# ==========================================================
+
+class WeeklyReporter:
+
+    def __init__(self, db):
+
+        self.db = db
+
+    def generate_report(self):
+
+        df = self.db.get_finished_matches()
+
+        if len(df) == 0:
+
+            print("\nRapor oluşturulacak veri yok.")
+            return
+
+        total = len(df)
+
+        home = len(df[df["result"] == "1"])
+        draw = len(df[df["result"] == "0"])
+        away = len(df[df["result"] == "2"])
+
+        print("\n")
+        print("=" * 50)
+        print("HAFTALIK RAPOR")
+        print("=" * 50)
+
+        print(f"Toplam Maç       : {total}")
+        print(f"Ev Sahibi Kazandı: {home}")
+        print(f"Beraberlik       : {draw}")
+        print(f"Deplasman Kazandı: {away}")
+
+        print("=" * 50)
+
+
+# ==========================================================
+# MOCK GECMIS VERI
+# ==========================================================
+
+def generate_mock_history(db):
+
+    sample_matches = [
+
+        {
+            "date":"2026-05-01",
+            "home":"A",
+            "away":"B",
+
+            "ms1":1.50,
+            "ms0":3.60,
+            "ms2":5.40,
+
+            "over25":1.70,
+            "under25":2.10,
+
+            "result":"1"
+        },
+
+        {
+            "date":"2026-05-02",
+            "home":"C",
+            "away":"D",
+
+            "ms1":1.52,
+            "ms0":3.70,
+            "ms2":5.20,
+
+            "over25":1.65,
+            "under25":2.20,
+
+            "result":"1"
+        },
+
+        {
+            "date":"2026-05-03",
+            "home":"E",
+            "away":"F",
+
+            "ms1":1.48,
+            "ms0":3.90,
+            "ms2":5.60,
+
+            "over25":1.80,
+            "under25":2.00,
+
+            "result":"2"
+        },
+
+        {
+            "date":"2026-05-04",
+            "home":"G",
+            "away":"H",
+
+            "ms1":1.51,
+            "ms0":3.80,
+            "ms2":5.50,
+
+            "over25":1.72,
+            "under25":2.05,
+
+            "result":"1"
+        },
+
+        {
+            "date":"2026-05-05",
+            "home":"I",
+            "away":"J",
+
+            "ms1":1.56,
+            "ms0":3.75,
+            "ms2":5.30,
+
+            "over25":1.69,
+            "under25":2.08,
+
+            "result":"1"
+        }
+
+    ]
+
+    existing = db.get_all_matches()
+
+    if len(existing) > 0:
+        return
+
+    for match in sample_matches:
+        db.insert_match(match)
+
+    print("Mock geçmiş veri oluşturuldu.")
+
+
+# ==========================================================
+# ANA PROGRAM
+# ==========================================================
+
+def main():
+
+    print("\nIDDAA ORAN ANALIZ SISTEMI\n")
+
+    db = DatabaseManager()
+
+    db.create_tables()
+
+    generate_mock_history(db)
+
+    bulletin = BulletinScraper.get_daily_bulletin()
+
+    print("\nBUGUNKU MACLAR\n")
+
+    print(tabulate(
+        bulletin,
+        headers="keys",
+        tablefmt="grid",
+        showindex=False
+    ))
+
+    analyzer = OddsAnalyzer(db)
+
+    print("\n")
+    print("=" * 70)
+    print("ORAN ANALIZ SONUCLARI")
+    print("=" * 70)
+
+    for _, row in bulletin.iterrows():
+
+        result = analyzer.analyze_ms1(
+            row["ms1"]
+        )
+
+        print(f"\n{row['home']} - {row['away']}")
+        print(f"MS1 Oranı : {row['ms1']}")
+
+        print(
+            f"Benzer Maç Sayısı : {result['sample']}"
+        )
+
+        print(
+            f"Geçmiş Başarı Oranı : %{result['success_rate']}"
+        )
+
+    reporter = WeeklyReporter(db)
+
+    reporter.generate_report()
+
+    db.close()
+
+    print("\nProgram tamamlandı.\n")
+
+
+if __name__ == "__main__":
+    main()
